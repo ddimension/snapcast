@@ -1,0 +1,104 @@
+name: debian-repository
+
+# Builds snapserver/snapclient for Debian trixie (amd64, arm64) with
+# .github/ci/debian-build.sh. On feature/mptcp every commit becomes a release:
+# tag debian/<version> (DEP-14), asset snapcast__trixie.tar with source and
+# binary packages. ddimension/debian_repository imports it from there at once
+# via repository_dispatch "release-import" (secret DEBIAN_REPOSITORY_TOKEN;
+# debian_repository has no schedule) and publishes it in the signed APT
+# repository.
+on:
+  push:
+    branches: [feature/mptcp]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: debian-repository-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DIST: trixie
+  SNAPWEB_VERSION: v0.9.2
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # the source package is built exactly once
+          - arch: amd64
+            runner: ubuntu-24.04
+            mode: full
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            mode: binary
+    runs-on: ${{ matrix.runner }}
+    name: build (${{ matrix.arch }})
+    timeout-minutes: 120
+    container:
+      image: debian:trixie
+    outputs:
+      version: ${{ steps.build.outputs.version }}
+      tag: ${{ steps.build.outputs.tag }}
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Tools
+        run: |
+          apt-get update -q
+          apt-get install -y -q --no-install-recommends git ca-certificates curl unzip \
+            devscripts equivs build-essential
+      - uses: actions/checkout@v7
+      - id: build
+        name: Build packages
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          .github/ci/debian-build.sh "out/snapcast__$DIST" "${{ matrix.mode }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: snapcast__${{ env.DIST }}-${{ matrix.arch }}
+          path: out/
+          retention-days: 14
+
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/feature/mptcp'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: snapcast__${{ env.DIST }}-*
+          merge-multiple: true
+          path: dl
+      - name: Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.build.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release $TAG exists, version unchanged: nothing to release"; exit 0
+          fi
+          ls -la "dl/snapcast__$DIST"
+          tar -C dl -cf "snapcast__$DIST.tar" "snapcast__$DIST"
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title "$VERSION ($DIST)" \
+            --notes "Debian packages snapserver/snapclient $VERSION for $DIST (amd64, arm64), built from $GITHUB_SHA (branch feature/mptcp, Multipath TCP support). Published by ddimension/debian_repository." \
+            "snapcast__$DIST.tar"
+          echo "released=1" >> "$GITHUB_ENV"
+      - name: Tell debian_repository
+        if: env.released == '1'
+        env:
+          GH_TOKEN: ${{ secrets.DEBIAN_REPOSITORY_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::DEBIAN_REPOSITORY_TOKEN not set: debian_repository has no schedule, run its import workflow by hand"; exit 1
+          fi
+          gh api repos/ddimension/debian_repository/dispatches -f event_type=release-import \
+            -f "client_payload[repo]=$GITHUB_REPOSITORY"
